@@ -27,6 +27,30 @@ const ROUTE_RULES = (process.env.ROUTE_RULES || "")
     };
   });
 
+// --- domainless proxy: name (first label of hostname) -> route rule ---
+const ROUTE_BY_NAME = {};
+for (const r of ROUTE_RULES) ROUTE_BY_NAME[r.hostname.split(".")[0].toLowerCase()] = r;
+
+function tokenOk(given) {
+  if (!TOKEN) return false; // fail closed: no token configured == no proxy/agent
+  const a = Buffer.from(String(given || ""));
+  const b = Buffer.from(TOKEN);
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+const projHttp = (req, res, rule) => {
+  const headers = { ...req.headers };
+  delete headers["x-stream-token"]; // never leak our gate token to the kernel
+  delete headers["host"];
+  const upReq = http.request(
+    { host: "127.0.0.1", port: rule.listenPort, method: req.method, path: res.locals_path, headers },
+    (upRes) => { res.writeHead(upRes.statusCode || 502, upRes.headers); upRes.pipe(res); }
+  );
+  upReq.on("error", () => { try { if (!res.headersSent) res.writeHead(502); res.end(); } catch (_) {} });
+  req.pipe(upReq);
+};
+
 let activeAgent = null;
 let activeBootTs = 0;
 let activeHost = "none";
@@ -39,6 +63,15 @@ const server = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "application/json" });
     return res.end(JSON.stringify({ ok: true }) + "\n");
   }
+  const m = req.url && req.url.match(/^\/_p\/([A-Za-z0-9_-]+)(\/.*)?$/);
+  if (m) {
+    if (!tokenOk(req.headers["x-stream-token"])) { res.writeHead(401); return res.end(); }
+    const rule = ROUTE_BY_NAME[m[1].toLowerCase()];
+    if (!rule) { res.writeHead(404); return res.end(); }
+    if (!activeAgent || activeAgent.readyState !== activeAgent.OPEN) { res.writeHead(503); return res.end(); }
+    res.locals_path = (m[2] || "/");
+    return projHttp(req, res, rule);
+  }
   res.writeHead(404);
   res.end();
 });
@@ -46,7 +79,7 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 0 });
 
 server.on("upgrade", (req, socket, head) => {
-  if (TOKEN && req.headers["x-stream-token"] !== TOKEN) {
+  if (!tokenOk(req.headers["x-stream-token"])) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     return socket.destroy();
   }
@@ -126,6 +159,28 @@ server.on("upgrade", (req, socket, head) => {
       ws.on("close", cleanup);
       tcpSock.resume();
     });
+    return;
+  }
+
+  if (url.pathname.startsWith("/_p/")) {
+    const mm = url.pathname.match(/^\/_p\/([A-Za-z0-9_-]+)(\/.*)?$/);
+    const rule = mm && ROUTE_BY_NAME[mm[1].toLowerCase()];
+    if (!rule || !activeAgent || activeAgent.readyState !== activeAgent.OPEN) {
+      socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+      return socket.destroy();
+    }
+    const up = net.connect(rule.listenPort, "127.0.0.1");
+    up.on("connect", () => {
+      const pth = (mm[2] || "/") + (url.search || "");
+      const hdrs = Object.entries(req.headers)
+        .filter(([k]) => k !== "host" && k !== "x-stream-token")
+        .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`).join("\r\n");
+      up.write(`${req.method} ${pth} HTTP/1.1\r\nhost: 127.0.0.1\r\n${hdrs}\r\n\r\n`);
+      if (head && head.length) up.write(head);
+      up.pipe(socket);
+      socket.pipe(up);
+    });
+    up.on("error", () => { try { socket.destroy(); } catch (_) {} });
     return;
   }
 
