@@ -65,7 +65,10 @@ const server = http.createServer((req, res) => {
   }
   const m = req.url && req.url.match(/^\/_p\/([A-Za-z0-9_-]+)(\/.*)?$/);
   if (m) {
-    if (!tokenOk(req.headers["x-stream-token"])) { res.writeHead(401); return res.end(); }
+    // Browsers cannot set custom headers on navigation/WebSocket, so allow
+    // `?st=<token>` as a fallback for the same gate token.
+    const q = new URL(req.url, "http://localhost").searchParams;
+    if (!tokenOk(req.headers["x-stream-token"] || q.get("st"))) { res.writeHead(401); return res.end(); }
     const rule = ROUTE_BY_NAME[m[1].toLowerCase()];
     if (!rule) { res.writeHead(404); return res.end(); }
     if (!activeAgent || activeAgent.readyState !== activeAgent.OPEN) { res.writeHead(503); return res.end(); }
@@ -79,11 +82,11 @@ const server = http.createServer((req, res) => {
 const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 0 });
 
 server.on("upgrade", (req, socket, head) => {
-  if (!tokenOk(req.headers["x-stream-token"])) {
+  const url = new URL(req.url, "http://localhost");
+  if (!tokenOk(req.headers["x-stream-token"] || url.searchParams.get("st"))) {
     socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
     return socket.destroy();
   }
-  const url = new URL(req.url, "http://localhost");
 
   if (url.pathname === "/_ctrl") {
     const bootTs = parseFloat(req.headers["x-boot-ts"] || "0") || 0;
@@ -171,7 +174,10 @@ server.on("upgrade", (req, socket, head) => {
     }
     const up = net.connect(rule.listenPort, "127.0.0.1");
     up.on("connect", () => {
-      const pth = (mm[2] || "/") + (url.search || "");
+      const sp = new URLSearchParams(url.search);
+      sp.delete("st");
+      const qs = sp.toString();
+      const pth = (mm[2] || "/") + (qs ? "?" + qs : "");
       const hdrs = Object.entries(req.headers)
         .filter(([k]) => k !== "host" && k !== "x-stream-token")
         .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(", ") : v}`).join("\r\n");
